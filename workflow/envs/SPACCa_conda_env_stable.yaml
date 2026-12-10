@@ -90,7 +90,7 @@ dependencies:
   - dataclasses=0.8=pyh6d0b6a4_7
   - datrie=0.8.2=py38h27cfd23_0
   - dbus=1.13.18=hb2f20db_0
-  - deeptools=3.5.1=pyhdfd78af_1
+  - deeptools=3.5.5
   - deeptoolsintervals=0.1.9=py38hbff2b2d_4
   - defusedxml=0.7.1=pyhd3eb1b0_0
   - dnaio=0.10.0=py38hbff2b2d_0

@@ -45,9 +45,22 @@ workdir: home_dir
 
 ### get the unique samples names and other variables
 # loading the sample table
-sample_metadata = pd.read_csv(str(config["workflow_configuration"]["sample_config_table"]),  sep='\t+', engine='python')   # target_id | input_id | broad
+sample_metadata = pd.read_csv(str(config["workflow_configuration"]["sample_config_table"]),  sep='\t+', engine='python')   # target_id | input_id | broad | group (optional)
+
+# more fields than header names would make pandas use the first column as index, shifting all the columns
+if not isinstance(sample_metadata.index, pd.RangeIndex):
+    os.system("printf '\033[1;31m\\n!!! The sample config table has more columns than names in its header line: give every column a name (e.g. *group* for the optional 4th column) !!!\\n\\n\033[0m'")
+    sys.exit(1)
+
+# optional 4th column: replicate group of each target
+if (sample_metadata.shape[1] > 3):
+    sample_group_column = list(sample_metadata.iloc[:,3])
+else:
+    sample_group_column = [None] * len(sample_metadata)
+
 #sample_metadata = sample_metadata.iloc[:,0:3].set_axis(['target_id', 'input_id', 'broad'], axis=1, inplace=False)
 sample_metadata = sample_metadata.iloc[:,0:3].set_axis(['target_id', 'input_id', 'broad'], axis=1, copy=False)
+sample_metadata["group"] = sample_group_column
 
 # A ChIP target can be called WITHOUT an input/control. This is triggered by
 # setting the input_id to 'none' (case-insensitive) in the sample config table.
@@ -211,6 +224,147 @@ else:
 
 
 
+### Replicate groups (optional 4th column of the sample config table)
+# Targets sharing a group get a group average (deepTools bigwigAverage) of every normalized/corrected
+# bigWig set and, when consensusRegions is available, a consensus peak set (consensusRegions).
+# An empty cell, 'none' or 'NA' leaves the target out of any group.
+def _colour_message(text, colour):
+    print("\033[1;" + colour + "m" + text + "\033[0m", flush = True)
+
+def _is_no_group(value):
+    return (value is None) or (str(value).strip().lower() in ["", "none", "na", "nan"])
+
+def _group_name(value):
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+TARGET_GROUP = {}
+for _target, _group in zip(sample_metadata["target_id"], sample_metadata["group"]):
+    if _is_no_group(_group):
+        continue
+    _group = _group_name(_group)
+    if re.fullmatch(r"[A-Za-z0-9._-]+", _group) is None:
+        _colour_message("\n!!! Group name *"+_group+"* (target *"+_target+"*) is not valid: use only letters, digits, dots, underscores and dashes !!!\n", "31")
+        sys.exit(1)
+    if (_target in TARGET_GROUP) and (TARGET_GROUP[_target] != _group):
+        _colour_message("\n!!! Target *"+_target+"* is assigned to more than one group in the sample config table !!!\n", "31")
+        sys.exit(1)
+    TARGET_GROUP[_target] = _group
+
+GROUP_TARGETS = {}
+for _target in sorted(TARGET_GROUP):
+    GROUP_TARGETS.setdefault(TARGET_GROUP[_target], []).append(_target)
+
+for _group in sorted(GROUP_TARGETS):
+    if (len(GROUP_TARGETS[_group]) < 2):
+        _colour_message("Group *"+_group+"* has a single target: no group average or consensus peaks for it.", "33")
+        del GROUP_TARGETS[_group]
+
+GROUPNAMES = sorted(GROUP_TARGETS)
+
+
+# Value of a sample table column for a target, read exactly as the shell rules do (awk '$1==target' on whitespace)
+def _sample_table_field(target, column):
+    with open(str(config["workflow_configuration"]["sample_config_table"]), newline='') as table:
+        for line in table:
+            fields = [x for x in re.split(r"[ \t\n]+", line) if x != ""]
+            if (len(fields) > 0) and (fields[0] == target):
+                return fields[column-1] if (len(fields) >= column) else ""
+    return ""
+
+# MACS calls broad peaks unless the 'broad' column reads 'false' (case-insensitive)
+TARGET_IS_BROAD = {t: (_sample_table_field(t, 3).lower() != "false") for t in TARGETNAMES}
+PEAK_FILE = {t: ''.join(["04_Called_peaks/", t, ".filtered.", peak_type, "_peaks.", ("broadPeak" if TARGET_IS_BROAD[t] else "narrowPeak")]) for t in TARGETNAMES}
+
+
+# Group averages of every normalized/corrected bigWig set (folder -> file name part after '{sample}_mapqX_DUP_')
+BW_SAMPLE_INFIX = ''.join(["_mapq", str(config["bam_features"]["MAPQ_threshold"]), "_", DUP, "_"])
+BW_BASENAME = ''.join(["RPGC.normalized_bs", str(config["bigWig_binSize"])])
+BIGWIG_AVERAGE_SETS = {"RPGC_normalized": BW_BASENAME}
+if (eval(str(config["GCbias_correction"]["correct_GCbias"])) == True):
+    BIGWIG_AVERAGE_SETS["RPGC_normalized_GC.corrected"] = BW_BASENAME + "_GC.corrected"
+if (eval(str(config["copy_number_variation"]["call_CNV"])) == True):
+    BIGWIG_AVERAGE_SETS["RPGC_normalized_CNA.corrected"] = BW_BASENAME + "_CNA.corrected"
+    if (eval(str(config["GCbias_correction"]["correct_GCbias"])) == True):
+        BIGWIG_AVERAGE_SETS["RPGC_normalized_GC.corrected_CNA.corrected"] = BW_BASENAME + "_GC.corrected_CNA.corrected"
+
+# bigwigAverage exists only from deepTools 3.5.2
+BIGWIGAVERAGE_AVAILABLE = os.path.exists(os.path.join(os.environ.get("CONDA_PREFIX", ""), "bin", "bigwigAverage"))
+
+if (len(GROUPNAMES) > 0) and BIGWIGAVERAGE_AVAILABLE:
+    group_average_bigWigs = [os.path.join("03_bigWig_bamCoverage", bw_set+"_merged", ''.join([group, BW_SAMPLE_INFIX, bw_type, "_merged.bw"])) for bw_set, bw_type in BIGWIG_AVERAGE_SETS.items() for group in GROUPNAMES]
+else:
+    group_average_bigWigs = []
+    if (len(GROUPNAMES) > 0):
+        _colour_message("\n!!! bigwigAverage not found in $CONDA_PREFIX/bin (it needs deepTools >= 3.5.2): the group-averaged bigWigs are skipped.\n    Update deepTools with: conda install -c conda-forge -c bioconda deeptools=3.5.5\n", "31")
+
+
+# Consensus peaks (consensusRegions) for groups of targets that are all narrow or all broad
+consensus_config = config.get("consensus_peaks", {})
+if not isinstance(consensus_config, dict):
+    consensus_config = {}
+
+def _consensus_setting(key, default):
+    value = consensus_config.get(key, default)
+    return default if (value is None) else value
+
+CONSENSUS_RSCRIPT = os.path.expanduser(os.path.expandvars(str(_consensus_setting("Rscript", "")).strip()))
+CONSENSUS_ENABLED = (CONSENSUS_RSCRIPT.lower() != "none")
+CONSENSUS_ENV_DIR = os.path.join(os.environ["CONDA_PREFIX"], "share", "consensusRegions_env") if (os.environ.get("CONDA_PREFIX", "") != "") else ""
+CONSENSUS_DIR = "04_Called_peaks/consensus_peaks"
+CONSENSUS_STATUS = os.path.join(CONSENSUS_DIR, "consensusRegions_environment.txt")
+CONSENSUS_COMBINATION = str(_consensus_setting("combination_method", "stouffer")).strip()
+CONSENSUS_WEIGHTS = str(_consensus_setting("weight_method", "equal")).strip()
+CONSENSUS_MIN_REPLICATES = str(_consensus_setting("min_replicates", "")).strip()
+CONSENSUS_CALIBRATE = str(_consensus_setting("calibrate_threshold", False)).strip().lower() in ["true", "t", "yes", "1"]
+CONSENSUS_N_PERMUTATIONS = int(_consensus_setting("n_permutations", 50))
+CONSENSUS_TARGET_FDR = float(_consensus_setting("target_FDR", 0.05))
+CONSENSUS_SEED = int(_consensus_setting("seed", 42))
+CONSENSUS_RECENTRE_WIDTH = int(_consensus_setting("recentre_width", 0))
+
+if CONSENSUS_ENABLED and (len(GROUPNAMES) > 0):
+    if CONSENSUS_COMBINATION not in ["stouffer", "fisher", "lancaster", "rankProduct"]:
+        _colour_message("\n!!! consensus_peaks > combination_method must be one among: stouffer, fisher, lancaster, rankProduct !!!\n", "31")
+        sys.exit(1)
+    if CONSENSUS_WEIGHTS not in ["equal", "frip", "librarySize", "intrinsic"]:
+        _colour_message("\n!!! consensus_peaks > weight_method must be one among: equal, frip, librarySize, intrinsic !!!\n", "31")
+        sys.exit(1)
+    if (CONSENSUS_MIN_REPLICATES.lower() not in ["", "none", "null"]) and (re.fullmatch(r"[0-9]*\.?[0-9]+%?", CONSENSUS_MIN_REPLICATES) is None):
+        _colour_message("\n!!! consensus_peaks > min_replicates must be a count (2), a proportion (0.5) or a percentage (\"50%\") !!!\n", "31")
+        sys.exit(1)
+
+CONSENSUS_GROUPS = []
+for _group in GROUPNAMES:
+    if (len(set([TARGET_IS_BROAD[t] for t in GROUP_TARGETS[_group]])) > 1):
+        _colour_message("Group *"+_group+"* mixes narrow and broad peak calling: no consensus peaks for it (its group-averaged bigWigs are still made).", "33")
+    else:
+        CONSENSUS_GROUPS.append(_group)
+
+if not CONSENSUS_ENABLED:
+    CONSENSUS_GROUPS = []
+
+CONSENSUS_OUTPUTS = [os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_peaks.bed"),
+                     os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_stats.tsv"),
+                     os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_QC.pdf"),
+                     os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensusRegions.rds")]
+
+if (len(CONSENSUS_GROUPS) > 0):
+    # status written by the checkpoint consensusRegions_environment: 'available<TAB>Rscript' or 'unavailable<TAB>reason'
+    def consensus_environment_status():
+        with open(checkpoints.consensusRegions_environment.get().output.status) as status_file:
+            fields = status_file.readline().rstrip("\n").split("\t")
+        return fields + [""] * (2 - len(fields))
+
+    def consensus_peak_results(wildcards):
+        if (consensus_environment_status()[0] == "available"):
+            return expand(CONSENSUS_OUTPUTS, GROUP = CONSENSUS_GROUPS)
+        else:
+            return []
+else:
+    consensus_peak_results = []
+
+
 
 ### Generation of global wildcard_constraints
 # Function to handle the values for the wilcards
@@ -227,7 +381,10 @@ def constraint_to(values: List[str]) -> str:
 wildcard_constraints:
     SAMPLE = constraint_to(SAMPLENAMES),
     TARGET = constraint_to(TARGETNAMES),
-    INPUT = constraint_to(INPUTNAMES if len(INPUTNAMES) > 0 else ["__no_input__"])
+    INPUT = constraint_to(INPUTNAMES if len(INPUTNAMES) > 0 else ["__no_input__"]),
+    GROUP = constraint_to([re.escape(g) for g in GROUPNAMES] if len(GROUPNAMES) > 0 else ["__no_group__"]),
+    BWSET = constraint_to([re.escape(s) for s in BIGWIG_AVERAGE_SETS.keys()]),
+    BWTYPE = constraint_to([re.escape(t) for t in BIGWIG_AVERAGE_SETS.values()])
 
 
 ruleorder: fastQC_filtered_BAM > normalized_bigWig > raw_bigWig
@@ -260,7 +417,9 @@ if (set(SAMPLENAMES) <= set(RUNNAMES)):
             CNV_coverage_plot = CNV_coverage_plot,
             CNV_results_GCbias = CNV_results_GCbias,
             GC_corrected_bam = GC_corrected_bam,
-            GC_corrected_bw = GC_corrected_bw
+            GC_corrected_bw = GC_corrected_bw,
+            group_average_bigWigs = group_average_bigWigs,
+            consensus_peaks = consensus_peak_results
         shell:
             """
             printf '\033[1;36mPipeline ended!\\n\033[0m'
@@ -1154,6 +1313,7 @@ if ((eval(str(config["bam_features"]["paired_end"])) == True)):
             merged_peaks_sorted = "05_Quality_controls_and_statistics/sample_comparisons_atPeaks/all_peaks_merged_sorted.bed"
         params:
             labels = ' '.join(SAMPLENAMES),
+            peak_files = ' '.join([PEAK_FILE[t] for t in TARGETNAMES]),
             blacklist = blacklist,
             ignore_for_normalization = ignore_for_normalization
         threads:
@@ -1166,7 +1326,8 @@ if ((eval(str(config["bam_features"]["paired_end"])) == True)):
 
             mkdir -p 05_Quality_controls_and_statistics/sample_comparisons_atPeaks/
 
-            PEAK_LIST=$(ls 04_Called_peaks/*_peaks.*Peak | grep -v gapped)
+            # peak files of the targets of this run only (not the *_peaks_chr copies or files left by other runs)
+            PEAK_LIST="{params.peak_files}"
 
             for i in ${{PEAK_LIST}}
             do
@@ -1187,6 +1348,7 @@ else:
             merged_peaks_sorted = "05_Quality_controls_and_statistics/sample_comparisons_atPeaks/all_peaks_merged_sorted.bed"
         params:
             labels = ' '.join(SAMPLENAMES),
+            peak_files = ' '.join([PEAK_FILE[t] for t in TARGETNAMES]),
             blacklist = blacklist,
             ignore_for_normalization = ignore_for_normalization
         threads:
@@ -1199,7 +1361,8 @@ else:
 
             mkdir -p 05_Quality_controls_and_statistics/sample_comparisons_atPeaks/
 
-            PEAK_LIST=$(ls 04_Called_peaks/*_peaks.*Peak | grep -v gapped)
+            # peak files of the targets of this run only (not the *_peaks_chr copies or files left by other runs)
+            PEAK_LIST="{params.peak_files}"
 
             for i in ${{PEAK_LIST}}
             do
@@ -1372,7 +1535,7 @@ if ((eval(str(config["bam_features"]["paired_end"])) == True)):
             mkdir -p 05_Quality_controls_and_statistics/peaks_stats/
 
             # define peak file
-            CALL_BROAD=$(grep -w {params.target} {params.sample_config_table} | cut -f 3 | sed -e 's/\\(.*\\)/\\L\\1/')
+            CALL_BROAD=$(awk -v s="{params.target}" '$1==s {{print $3; exit}}' {params.sample_config_table} | sed -e 's/\\(.*\\)/\\L\\1/')
 
             if [ $CALL_BROAD == "false" ]; then
                 CALLING_MODE="narrow"
@@ -1456,7 +1619,7 @@ else:
             mkdir -p 05_Quality_controls_and_statistics/peaks_stats/
 
             # define peak file
-            CALL_BROAD=$(grep -w {params.target} {params.sample_config_table} | cut -f 3 | sed -e 's/\\(.*\\)/\\L\\1/')
+            CALL_BROAD=$(awk -v s="{params.target}" '$1==s {{print $3; exit}}' {params.sample_config_table} | sed -e 's/\\(.*\\)/\\L\\1/')
 
             if [ $CALL_BROAD == "false" ]; then
                 CALLING_MODE="narrow"
@@ -2376,7 +2539,7 @@ rule CopywriteR:
         rm -r {params.outdir}/CNAprofiles
         mkdir -p {params.outdir}
 
-        BROAD=$(grep -w {params.sample} {params.sample_config_table} | cut -f 3 | sed -e 's/\\(.*\\)/\\L\\1/')
+        BROAD=$(awk -v s="{params.sample}" '$1==s {{print $3; exit}}' {params.sample_config_table} | sed -e 's/\\(.*\\)/\\L\\1/')
 
         if [ $BROAD == "false" ]; then
             EXT="narrowPeak"
@@ -2446,7 +2609,7 @@ if not any([os.path.exists(''.join([re.sub(".gz", "", config["genomic_annotation
         shell:
             """
             printf '\033[1;36mGenerating genome index (.fai)...\\n\033[0m'
-            $CONDA_PREFIX/bin/samtools faidx {input.genome_fasta} -o {output.genome_fai}
+            $CONDA_PREFIX/bin/samtools faidx {input.genome} -o {output.genome_fai}
             """
 
 
@@ -2556,6 +2719,443 @@ rule correct_CNV_GCbias_corrected_bigWigs:
             cp {input.normalized_bigWig} {output.CNA_corrected_bw}
         fi
         """
+
+
+
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>  REPLICATE GROUPS  <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+# Optional 4th column 'group' of the sample config table: group average of every
+# normalized/corrected bigWig set, and consensus peaks of the targets of each group.
+
+# ----------------------------------------------------------------------------------------
+# Group average of the normalized/corrected bigWigs (deepTools bigwigAverage)
+rule bigwigAverage_replicate_groups:
+    input:
+        bigWigs = lambda wildcards: [os.path.join("03_bigWig_bamCoverage", wildcards.BWSET, ''.join([t, BW_SAMPLE_INFIX, wildcards.BWTYPE, ".bw"])) for t in GROUP_TARGETS[wildcards.GROUP]]
+    output:
+        group_average = os.path.join("03_bigWig_bamCoverage", "{BWSET}_merged", ''.join(["{GROUP}", BW_SAMPLE_INFIX, "{BWTYPE}_merged.bw"]))
+    params:
+        group = "{GROUP}",
+        bw_set = "{BWSET}",
+        outdir = os.path.join("03_bigWig_bamCoverage", "{BWSET}_merged"),
+        blacklist = blacklist,
+        bw_binSize = config["bigWig_binSize"]
+    threads:
+        max(math.floor(workflow.cores/max(len(GROUPNAMES), 1)), 1)
+    log:
+        out = os.path.join("03_bigWig_bamCoverage", "{BWSET}_merged", "logs", "{GROUP}_{BWTYPE}_bigwigAverage_log.out"),
+        err = os.path.join("03_bigWig_bamCoverage", "{BWSET}_merged", "logs", "{GROUP}_{BWTYPE}_bigwigAverage_log.err")
+    benchmark:
+        "benchmarks/bigwigAverage_replicate_groups/bigwigAverage_replicate_groups---{BWSET}---{GROUP}_{BWTYPE}_benchmark.txt"
+    shell:
+        """
+        printf '\033[1;36m{params.group}: averaging the {params.bw_set} bigWigs of the group...\\n\033[0m'
+
+        mkdir -p {params.outdir}/logs
+
+        $CONDA_PREFIX/bin/bigwigAverage \
+        -b {input.bigWigs} \
+        -o {output.group_average} \
+        --binSize {params.bw_binSize} \
+        --blackListFileName {params.blacklist} \
+        -p {threads} > {log.out} 2> {log.err}
+        """
+
+
+
+# ----------------------------------------------------------------------------------------
+# Consensus peaks of each group (consensusRegions)
+if (len(CONSENSUS_GROUPS) > 0):
+
+    # Can consensusRegions be loaded? Without 'consensus_peaks > Rscript' the pipeline uses, and on
+    # first use builds, a separate R environment inside the SPACCa one: $CONDA_PREFIX/share/consensusRegions_env.
+    # Always exits 0: the status file says whether the consensus peaks can be made, and Snakemake
+    # re-evaluates the jobs to run once this checkpoint is done. The status file is removed at the end of the run.
+    localrules: consensusRegions_environment
+
+    checkpoint consensusRegions_environment:
+        output:
+            status = CONSENSUS_STATUS
+        params:
+            rscript = CONSENSUS_RSCRIPT,
+            env_dir = CONSENSUS_ENV_DIR,
+            consensus_dir = CONSENSUS_DIR
+        threads: 1
+        log:
+            out = os.path.join(CONSENSUS_DIR, "logs", "consensusRegions_environment.log")
+        benchmark:
+            "benchmarks/consensusRegions_environment/consensusRegions_environment---allGroups_benchmark.txt"
+        shell:
+            """
+            printf '\033[1;36mChecking for consensusRegions...\\n\033[0m'
+
+            mkdir -p {params.consensus_dir}/logs
+            : > {log.out}
+
+            # exit status 0 when the Rscript given as first argument can load consensusRegions
+            has_consensusRegions() {{
+                [ -x "$1" ] && "$1" -e 'quit(status = as.integer(!requireNamespace("consensusRegions", quietly = TRUE)))' >> {log.out} 2>&1
+            }}
+
+            REASON=""
+            if [ -n "{params.rscript}" ]; then
+                # R installation given in the config file: check it, never build anything
+                RSCRIPT="{params.rscript}"
+                if ! has_consensusRegions "$RSCRIPT"; then
+                    REASON="consensusRegions cannot be loaded by $RSCRIPT (consensus_peaks > Rscript)"
+                fi
+            elif [ -z "{params.env_dir}" ]; then
+                RSCRIPT=""
+                REASON="CONDA_PREFIX is not set, so there is no SPACCa environment to build the consensusRegions environment in"
+            else
+                ENV_DIR="{params.env_dir}"
+                RSCRIPT="$ENV_DIR/bin/Rscript"
+                if ! has_consensusRegions "$RSCRIPT"; then
+                    mkdir -p "$(dirname "$ENV_DIR")" 2>> {log.out} || true
+                    if [ ! -w "$(dirname "$ENV_DIR")" ]; then
+                        REASON="$(dirname "$ENV_DIR") is not writable (SPACCa environment shared with other users?)"
+                    else
+                        CONDA_BIN="${{CONDA_EXE:-${{MAMBA_EXE:-}}}}"
+                        if [ -z "$CONDA_BIN" ]; then
+                            CONDA_BIN=$(command -v mamba || command -v conda || command -v micromamba || true)
+                        fi
+
+                        if [ -z "$CONDA_BIN" ]; then
+                            REASON="no conda, mamba or micromamba found to build the consensusRegions environment"
+                        else
+                            # one build at a time, also between runs sharing the same SPACCa environment
+                            exec 9> "$ENV_DIR.lock"
+                            if command -v flock > /dev/null 2>&1; then
+                                flock -w 7200 9 || true
+                            fi
+
+                            if ! has_consensusRegions "$RSCRIPT"; then
+                                printf '\033[1;36mBuilding the consensusRegions environment in %s (first use only, it takes some minutes)...\\n\033[0m' "$ENV_DIR"
+                                rm -rf "$ENV_DIR"
+
+                                # 1. the bioconda package
+                                "$CONDA_BIN" create -y -q -p "$ENV_DIR" --override-channels -c conda-forge -c bioconda bioconductor-consensusregions >> {log.out} 2>&1 || true
+
+                                # 2. if not available: R and the dependencies from conda, consensusRegions from Bioconductor (GitHub as last resort)
+                                if ! has_consensusRegions "$RSCRIPT"; then
+                                    rm -rf "$ENV_DIR"
+                                    "$CONDA_BIN" create -y -q -p "$ENV_DIR" --override-channels -c conda-forge -c bioconda \
+                                    "r-base>=4.5" r-biocmanager r-dplyr r-ggplot2 r-rlang r-tibble r-tidyr \
+                                    bioconductor-biocgenerics bioconductor-biocparallel bioconductor-genomeinfodb bioconductor-genomicranges \
+                                    bioconductor-iranges bioconductor-rsamtools bioconductor-rtracklayer bioconductor-s4vectors \
+                                    bioconductor-summarizedexperiment >> {log.out} 2>&1 || true
+
+                                    if [ -x "$RSCRIPT" ]; then
+                                        "$RSCRIPT" -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); try(BiocManager::install("consensusRegions", update = FALSE, ask = FALSE)); if (!requireNamespace("consensusRegions", quietly = TRUE)) install.packages("https://github.com/sebastian-gregoricchio/consensusRegions/archive/refs/heads/main.tar.gz", repos = NULL, type = "source")' >> {log.out} 2>&1 || true
+                                    fi
+                                fi
+
+                                if has_consensusRegions "$RSCRIPT"; then
+                                    # optional, only used for the UpSet plot
+                                    "$RSCRIPT" -e 'if (!requireNamespace("ComplexUpset", quietly = TRUE)) try(install.packages("ComplexUpset", repos = "https://cloud.r-project.org"))' >> {log.out} 2>&1 || true
+                                else
+                                    rm -rf "$ENV_DIR"
+                                    REASON="the consensusRegions environment could not be built (no internet connection?)"
+                                fi
+                            fi
+
+                            rm -f "$ENV_DIR.lock"
+                        fi
+                    fi
+                fi
+            fi
+
+            if [ -z "$REASON" ]; then
+                printf 'available\\t%s\\n' "$RSCRIPT" > {output.status}
+                printf '\033[1;36mconsensusRegions found: %s\\n\033[0m' "$RSCRIPT"
+            else
+                printf 'unavailable\\t%s\\n' "$REASON" > {output.status}
+                printf '\033[1;33mConsensus peaks skipped: %s.\\nDetails in {log.out}. To build the environment by hand:\\n  conda create -y -p $CONDA_PREFIX/share/consensusRegions_env -c conda-forge -c bioconda bioconductor-consensusregions\\n\033[0m' "$REASON"
+            fi
+            """
+
+
+
+    # R script used by every group; written at run time and deleted when the last group is done
+    rule generate_consensusRegions_Rscript:
+        output:
+            script = temp(os.path.join(CONSENSUS_DIR, "SPACCa_consensusRegions_script.R"))
+        threads: 1
+        benchmark:
+            "benchmarks/generate_consensusRegions_Rscript/generate_consensusRegions_Rscript---allGroups_benchmark.txt"
+        run:
+            shell("printf '\033[1;36mGenerating the Rscript used to build the consensus peaks (consensusRegions)...\\n\033[0m'")
+
+            x = r"""# SPACCa: consensus peaks of one replicate group with consensusRegions
+            # Written by the pipeline at run time and deleted at the end of the run.
+
+            args = commandArgs(trailingOnly = TRUE)
+
+            get_arg = function(key, default = "") {
+                hit = grep(paste0("^--", key, "="), args, value = TRUE)
+                if (length(hit) == 0) return(default)
+                sub(paste0("^--", key, "="), "", hit[1])
+            }
+            split_arg = function(key) {
+                value = get_arg(key)
+                if (!nzchar(value)) return(character(0))
+                strsplit(value, ",", fixed = TRUE)[[1]]
+            }
+
+            group = get_arg("GROUP")
+            peak_files = split_arg("PEAKS")
+            target_names = split_arg("TARGETS")
+            bam_files = split_arg("BAMS")
+            frip_table = get_arg("FRIPTABLE")
+            blacklist = get_arg("BLACKLIST")
+            out_bed = get_arg("OUTBED")
+            out_stats = get_arg("OUTSTATS")
+            out_qc = get_arg("OUTQC")
+            out_rds = get_arg("OUTRDS")
+            threads = max(as.integer(get_arg("THREADS", "1")), 1L)
+            combination = get_arg("COMBINATION", "stouffer")
+            weighting = get_arg("WEIGHTS", "equal")
+            min_replicates_setting = get_arg("MINREPLICATES", "")
+            calibrate = toupper(get_arg("CALIBRATE", "FALSE")) == "TRUE"
+            n_permutations = as.integer(get_arg("NPERMUTATIONS", "50"))
+            target_fdr = as.numeric(get_arg("TARGETFDR", "0.05"))
+            seed = as.integer(get_arg("SEED", "42"))
+            recentre_width = as.integer(get_arg("RECENTREWIDTH", "0"))
+            broad = toupper(get_arg("BROAD", "FALSE")) == "TRUE"
+
+            suppressPackageStartupMessages(library(consensusRegions))
+            message("Group: ", group, " (", length(peak_files), " replicates: ", paste(target_names, collapse = ", "), ")")
+            message("consensusRegions version: ", as.character(utils::packageVersion("consensusRegions")))
+            n_replicates = length(peak_files)
+
+
+            ## Replicates that must hold a peak: a count, a proportion (< 1) or a percentage ("50%"), rounded up
+            ## as consensusRegions does, then kept between 2 (smallest consensus) and the size of the group
+            resolve_min_replicates = function(value, n) {
+                value = trimws(value)
+                if (!nzchar(value) || tolower(value) %in% c("none", "null", "na")) return(NULL)
+                if (grepl("%$", value)) {
+                    total = ceiling(as.numeric(sub("%$", "", value)) / 100 * n)
+                } else {
+                    number = as.numeric(value)
+                    total = if (number < 1) ceiling(number * n) else round(number)
+                }
+                if (is.na(total) || total <= 0) stop("min_replicates '", value, "' is not a count, a proportion or a percentage")
+                if (total < 2) {
+                    message("min_replicates '", value, "' gives ", total, " of ", n, " replicates: 2 are used, the smallest consensus")
+                    total = 2
+                }
+                if (total > n) {
+                    message("min_replicates '", value, "' gives ", total, " replicates but the group has ", n, ": ", n, " are used")
+                    total = n
+                }
+                as.integer(total)
+            }
+            min_replicates = resolve_min_replicates(min_replicates_setting, n_replicates)
+            message("Replicates that must hold a peak: ", if (is.null(min_replicates)) "2 (consensusRegions default)" else min_replicates)
+
+
+            ## Blacklisted regions (the BED file given to deepTools)
+            exclude_regions = NULL
+            if (nzchar(blacklist) && file.exists(blacklist)) {
+                exclude_regions = tryCatch({
+                    bl = utils::read.delim(blacklist, header = FALSE, comment.char = "#", stringsAsFactors = FALSE)
+                    GenomicRanges::GRanges(seqnames = as.character(bl[[1]]),
+                                           ranges = IRanges::IRanges(start = as.integer(bl[[2]]) + 1L, end = as.integer(bl[[3]])))
+                }, error = function(e) {
+                    message("The blacklist could not be read (", conditionMessage(e), "): no regions excluded")
+                    NULL
+                })
+            }
+            message("Blacklisted regions: ", if (is.null(exclude_regions)) 0 else length(exclude_regions))
+
+
+            ## Peaks as MACS wrote them, chromosome names untouched
+            peak_list = readPeakSets(peak_files,
+                                     sampleNames = target_names,
+                                     keepStandardChromosomes = FALSE,
+                                     seqlevelsStyle = NULL)
+
+
+            ## Replicate weights
+            frip = NULL
+            if (weighting == "frip") {
+                frip_tb = utils::read.delim(frip_table, stringsAsFactors = FALSE)
+                frip = as.numeric(frip_tb$FRiP[match(target_names, frip_tb$sample)])
+            }
+            library_size = NULL
+            if (weighting == "librarySize") {
+                ## mapped reads from the BAM index; SPACCa names it *.bai rather than *.bam.bai, so try both
+                mapped_reads = function(bam) {
+                    for (index in unique(c(bam, sub("\\.bam$", "", bam), sub("\\.bam$", ".bai", bam)))) {
+                        value = tryCatch(sum(Rsamtools::idxstatsBam(bam, index = index)$mapped), error = function(e) NA_real_)
+                        if (!is.na(value)) return(value)
+                    }
+                    stop("no index found for ", bam)
+                }
+                library_size = unname(vapply(bam_files, mapped_reads, numeric(1)))
+            }
+            weights = computeReplicateWeights(peak_list,
+                                              method = weighting,
+                                              frip = frip,
+                                              librarySize = library_size)
+            message("Replicate weights (", weighting, "): ", paste(names(weights), signif(weights, 3), sep = " = ", collapse = ", "))
+
+
+            ## Optional calibration of the combined threshold, with the same settings as the consensus
+            calibration = NULL
+            if (calibrate) {
+                calibration = calibrateThreshold(peak_list,
+                                                 weights = weights,
+                                                 combinationMethod = combination,
+                                                 nPermutations = n_permutations,
+                                                 targetFDR = target_fdr,
+                                                 minReplicates = min_replicates,
+                                                 excludeRegions = exclude_regions,
+                                                 BPPARAM = threads,
+                                                 seed = seed)
+            }
+
+
+            ## Consensus
+            result = buildConsensus(peak_list,
+                                    weights = weights,
+                                    calibration = calibration,
+                                    combinationMethod = combination,
+                                    minReplicates = min_replicates,
+                                    excludeRegions = exclude_regions)
+            consensus = consensusRanges(result)
+            message("Consensus regions: ", length(consensus))
+
+
+            ## Consensus BED (score = 10 x combined -log10 p, capped at 1000, as exportConsensus() does)
+            if (length(consensus) == 0) {
+                message("WARNING: the consensus of group ", group, " is empty, the BED file is empty")
+                invisible(file.create(out_bed))
+            } else if ((recentre_width > 0) && !broad) {
+                message("Recentring the consensus on the summits: ", recentre_width, " bp")
+                recentred = recentrePeaks(result, width = recentre_width)
+                neg_log10_p = S4Vectors::mcols(recentred)$combinedNegLog10P
+                if (is.null(neg_log10_p)) neg_log10_p = rep(NA_real_, length(recentred))
+                score = pmin(round(neg_log10_p * 10), 1000)
+                score[is.na(score)] = 0
+                S4Vectors::mcols(recentred) = S4Vectors::DataFrame(name = paste0("consensus_", seq_along(recentred)),
+                                                                   score = as.integer(pmax(score, 0)))
+                rtracklayer::export(recentred, con = out_bed, format = "bed")
+            } else {
+                exportConsensus(result, file = out_bed, format = "bed")
+            }
+
+
+            ## Per-replicate statistics
+            utils::write.table(as.data.frame(consensusStats(result)), file = out_stats, sep = "\t", quote = FALSE, row.names = FALSE)
+
+
+            ## QC plots
+            draw_plot = function(label, plot) {
+                tryCatch(print(plot), error = function(e) message("Plot ", label, " skipped: ", conditionMessage(e)))
+            }
+            grDevices::pdf(out_qc, width = 8, height = 6)
+            draw_plot("plotRescue", plotRescue(result))
+            draw_plot("plotJaccard", plotJaccard(result))
+            if (!is.null(calibration)) draw_plot("plotCalibration", plotCalibration(calibration))
+            if (requireNamespace("ComplexUpset", quietly = TRUE) && (length(consensus) > 0)) {
+                draw_plot("plotUpset", plotUpset(result))
+            } else {
+                message("Plot plotUpset skipped: it needs the ComplexUpset package and a non-empty consensus")
+            }
+            invisible(grDevices::dev.off())
+
+
+            ## Whole result, for further work in R
+            saveRDS(result, file = out_rds)
+            message("Done.")
+            """
+
+            with open(str(output.script), "w") as f:
+                f.write(x)
+
+
+
+    # Consensus peaks of one group
+    rule consensus_peaks_replicate_groups:
+        input:
+            peaks = lambda wildcards: [''.join(["04_Called_peaks/", t, ".filtered.", peak_type, "_peaks.xls"]) for t in GROUP_TARGETS[wildcards.GROUP]],
+            bams = (lambda wildcards: [os.path.join("01_BAM_filtered", t + FILTERED_BAM_SUFFIX) for t in GROUP_TARGETS[wildcards.GROUP]]) if (CONSENSUS_WEIGHTS == "librarySize") else [],
+            bais = (lambda wildcards: [os.path.join("01_BAM_filtered", t + FILTERED_BAI_SUFFIX) for t in GROUP_TARGETS[wildcards.GROUP]]) if (CONSENSUS_WEIGHTS == "librarySize") else [],
+            frip_table = "05_Quality_controls_and_statistics/peaks_stats/all_samples_FRiP_report.tsv" if (CONSENSUS_WEIGHTS == "frip") else [],
+            script = os.path.join(CONSENSUS_DIR, "SPACCa_consensusRegions_script.R"),
+            environment_status = ancient(CONSENSUS_STATUS)   # gives the Rscript to use; ancient: re-written at every run, it must not trigger re-runs
+        output:
+            bed = os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_peaks.bed"),
+            stats = os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_stats.tsv"),
+            qc = os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensus_QC.pdf"),
+            rds = os.path.join(CONSENSUS_DIR, "{GROUP}", "{GROUP}_consensusRegions.rds")
+        params:
+            group = "{GROUP}",
+            outdir = os.path.join(CONSENSUS_DIR, "{GROUP}"),
+            rscript = lambda wildcards: consensus_environment_status()[1],
+            peaks = lambda wildcards: ','.join([PEAK_FILE[t] for t in GROUP_TARGETS[wildcards.GROUP]]),
+            targets = lambda wildcards: ','.join(GROUP_TARGETS[wildcards.GROUP]),
+            bams = lambda wildcards: ','.join([os.path.join("01_BAM_filtered", t + FILTERED_BAM_SUFFIX) for t in GROUP_TARGETS[wildcards.GROUP]]),
+            frip_table = "05_Quality_controls_and_statistics/peaks_stats/all_samples_FRiP_report.tsv",
+            broad = lambda wildcards: str(TARGET_IS_BROAD[GROUP_TARGETS[wildcards.GROUP][0]]),
+            blacklist = blacklist,
+            combination_method = CONSENSUS_COMBINATION,
+            weight_method = CONSENSUS_WEIGHTS,
+            min_replicates = CONSENSUS_MIN_REPLICATES,
+            calibrate = str(CONSENSUS_CALIBRATE),
+            n_permutations = CONSENSUS_N_PERMUTATIONS,
+            target_FDR = CONSENSUS_TARGET_FDR,
+            seed = CONSENSUS_SEED,
+            recentre_width = CONSENSUS_RECENTRE_WIDTH
+        threads:
+            max(math.floor(workflow.cores/len(CONSENSUS_GROUPS)), 1)
+        log:
+            out = os.path.join(CONSENSUS_DIR, "{GROUP}", "logs", "{GROUP}_consensusRegions.log")
+        benchmark:
+            "benchmarks/consensus_peaks_replicate_groups/consensus_peaks_replicate_groups---{GROUP}_benchmark.txt"
+        shell:
+            """
+            printf '\033[1;36m{params.group}: building the consensus peaks (consensusRegions)...\\n\033[0m'
+
+            mkdir -p {params.outdir}/logs
+
+            "{params.rscript}" {input.script} \
+            "--GROUP={params.group}" \
+            "--PEAKS={params.peaks}" \
+            "--TARGETS={params.targets}" \
+            "--BAMS={params.bams}" \
+            "--FRIPTABLE={params.frip_table}" \
+            "--BLACKLIST={params.blacklist}" \
+            "--OUTBED={output.bed}" \
+            "--OUTSTATS={output.stats}" \
+            "--OUTQC={output.qc}" \
+            "--OUTRDS={output.rds}" \
+            "--THREADS={threads}" \
+            "--COMBINATION={params.combination_method}" \
+            "--WEIGHTS={params.weight_method}" \
+            "--MINREPLICATES={params.min_replicates}" \
+            "--CALIBRATE={params.calibrate}" \
+            "--NPERMUTATIONS={params.n_permutations}" \
+            "--TARGETFDR={params.target_FDR}" \
+            "--SEED={params.seed}" \
+            "--RECENTREWIDTH={params.recentre_width}" \
+            "--BROAD={params.broad}" &> {log.out}
+            """
+
+
+### The consensusRegions status file is checked again at every run: remove it when the run ends
+def _remove_consensus_status():
+    if os.path.exists(CONSENSUS_STATUS):
+        os.remove(CONSENSUS_STATUS)
+
+onsuccess:
+    _remove_consensus_status()
+
+onerror:
+    _remove_consensus_status()
 
 
 

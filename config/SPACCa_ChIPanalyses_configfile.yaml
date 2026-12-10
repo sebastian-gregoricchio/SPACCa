@@ -42,13 +42,28 @@ fragment_length: 200
 correlation_heatmap_colorMap: 'PuBuGn'
 
 
-### 4. GC-bias correction
+### 4. Replicate groups (optional 4th column 'group' of the sample config table)
+# Targets of the same group get a group average of every normalized/corrected bigWig set (deepTools bigwigAverage)
+# and consensus peaks (consensusRegions) built from the peaks called with macs_qValue_cutoff.
+consensus_peaks:
+  Rscript: ""                     # "" = $CONDA_PREFIX/share/consensusRegions_env/bin/Rscript (environment built at first use); or the path to an Rscript that has consensusRegions; "none" = no consensus peaks
+  min_replicates: ""              # replicates of a group that must hold a peak: a count (2), a proportion (0.5) or a percentage ("50%"), rounded up and kept between 2 and the group size; "" = the peak plus one other replicate
+  combination_method: "stouffer"  # stouffer, fisher, lancaster or rankProduct
+  weight_method: "equal"          # equal, frip, librarySize or intrinsic
+  calibrate_threshold: False      # estimate the combined threshold by permutations (n_permutations, target_FDR, seed)
+  n_permutations: 50
+  target_FDR: 0.05
+  seed: 42
+  recentre_width: 0               # 0 = no recentring; otherwise width (bp) of the consensus regions recentred on the summits (narrow peaks only)
+
+
+### 5. GC-bias correction
 GCbias_correction:
   correct_GCbias: False
   GCbias_fragment_length: 200
 
 
-### 5. Somatic Variants
+### 6. Somatic Variants
 somatic_variants:
   call_variants: True
   dbsnp_file: "/path/to/dbsnp_file.vcf.gz"
@@ -59,7 +74,7 @@ somatic_variants:
   SnpSift_vcf_fields_to_extract: [ "CHROM", "POS", "ID", "REF", "ALT", "QUAL", "DP", "AF", "FILTER", "FORMAT", "GEN[*].GT", "GEN[*].AD", "GEN[*].AF" ]
 
 
-### 6. Copy Number Variations
+### 7. Copy Number Variations
 copy_number_variation:
   call_CNV: True
   kb_bin_resolution: 20
