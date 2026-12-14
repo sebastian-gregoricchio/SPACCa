@@ -8,6 +8,16 @@ title: "changeLog"
 
 <br>
 
+#### [v0.1.5](https://github.com/sebastian-gregoricchio/SPACCa/releases/tag/0.1.5) - not released yet
+* **New default values** in the configuration files of both workflows (only runs that use these files, or copies made from them, are affected; configuration files made before keep their values):
+  * duplicates are removed: `remove_duplicates: True` (DNA-mapping and ChIP-analyses), so bams and all output files carry the `_dedup` tag instead of `_mdup`. The ChIP-analyses `bam_suffix` is now `"_mapq20_dedup_sorted.bam"`, matching the bams of the DNA-mapping workflow run with its defaults.
+  * paired-end data: `paired_end: True` (it was empty in the DNA-mapping configuration and `False` in the ChIP-analyses one).
+  * genome hg38 (ChIP-analyses): `genome_id: "hg38"`, example paths for the hg38 FASTA and blacklist, and `effective_genomeSize` and `ignore_for_normalization` of hg38 as listed in `resources/chromosomes_sizes_for_normalization.yaml` (chromosome names without the 'chr' prefix).
+  * variant calling (`somatic_variants > call_variants`) and CNV detection (`copy_number_variation > call_CNV`) are off.
+* To keep the previous behaviour, set `remove_duplicates: False` (and `bam_suffix: "_mapq20_mdup_sorted.bam"` in the ChIP-analyses configuration), `call_variants: True` and `call_CNV: True`, and set `paired_end` and the genome parameters to your data.
+
+<br>
+
 #### [v0.1.4](https://github.com/sebastian-gregoricchio/SPACCa/releases/tag/0.1.4) - December 10<sup>th</sup> 2026
 * **Replicate groups** (ChIP-analyses workflow): new optional 4th column `group` in the sample config table. Tables with three columns work as before. Targets with an empty cell, `none` or `NA` belong to no group; groups with a single target are skipped. Group names may contain letters, digits, dots, underscores and dashes only.
 * **Group-averaged bigWigs**: for every group, the normalized/corrected bigWigs of its targets are averaged with deepTools `bigwigAverage` (same bin size and blacklist as the per-sample bigWigs): `RPGC_normalized` always, and `RPGC_normalized_GC.corrected`, `RPGC_normalized_CNA.corrected`, `RPGC_normalized_GC.corrected_CNA.corrected` when GC-bias and/or CNA correction are on. Raw-coverage bigWigs are not averaged. Output: `03_bigWig_bamCoverage/<set>_merged/<group>_mapq<MAPQ>_<dup>_<suffix>_merged.bw`. `bigwigAverage` needs deepTools >= 3.5.2: the conda environment now pins deepTools 3.5.5, and older environments skip the averages with a message.
