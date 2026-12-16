@@ -15,14 +15,95 @@ import numpy
 import pandas as pd
 import math
 from itertools import combinations
+import yaml
 
 
 # Define general variables
-genome_used = (str(config["genomic_annotations"]["genome_id"])).lower()
-genome_fasta = str(config["genomic_annotations"]["genome_fasta"])
-blacklist = str(config["genomic_annotations"]["blacklist"])
-genomeSize = config["genomic_annotations"]["effective_genomeSize"]
-ignore_for_normalization = str(config["genomic_annotations"]["ignore_for_normalization"])
+### Genome annotations: from 'genomic_annotations' (this config file) or from the entry 'genome_id' of a genomes file ('genomes_file')
+def genome_setting_error(message):
+    sys.stdout.write("\033[1;31m\n!!! " + message + " !!!\n\n\033[0m")
+    sys.stdout.flush()
+    sys.exit(1)
+
+def genome_config_string(value):
+    # empty config values (e.g. 'genome_id:' with nothing after it) are read as None
+    return "" if value is None else str(value).strip()
+
+def genome_expand_path(path, base_dir = None):
+    # '~' and $VARIABLES are expanded; relative paths of a genomes file are read from its folder (base_dir)
+    path = os.path.expandvars(os.path.expanduser(genome_config_string(path)))
+    if (path != "") and (base_dir is not None) and (not os.path.isabs(path)):
+        path = os.path.normpath(os.path.join(base_dir, path))
+    return path
+
+def genome_chromosome_list(value):
+    # space-separated string or yaml list -> space-separated string ("" = no chromosome)
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return " ".join([str(i).strip() for i in value if str(i).strip() != ""])
+    return " ".join(str(value).split())
+
+def genome_effective_size(value, source):
+    try:
+        size = float(genome_config_string(value))
+    except ValueError:
+        size = -1.0
+    if not ((size > 0) and size.is_integer()):
+        genome_setting_error("The effective genome size must be a positive whole number (found '" + genome_config_string(value) + "' in " + source + ")")
+    return int(size)
+
+genomic_annotations = config.get("genomic_annotations") or {}
+genome_id = genome_config_string(config.get("genome_id"))
+if (genome_id == ""):
+    genome_id = genome_config_string(genomic_annotations.get("genome_id"))   # config files older than v0.1.5
+genomes_file = genome_config_string(config.get("genomes_file"))
+call_variants = (eval(str(config["somatic_variants"]["call_variants"])) == True)
+
+if (genomes_file != ""):
+    genomes_file = os.path.abspath(genome_expand_path(genomes_file))
+    genome_source = genomes_file
+    if not (os.path.isfile(genomes_file)):
+        genome_setting_error("*genomes_file* does not exist: " + genomes_file)
+    try:
+        with open(genomes_file) as genomes_yaml:
+            genomes_table = yaml.safe_load(genomes_yaml)
+    except yaml.YAMLError as yaml_error:
+        genome_setting_error("*genomes_file* is not a valid yaml file (" + genomes_file + "):\n" + str(yaml_error))
+    if not (isinstance(genomes_table, dict) and (len(genomes_table) > 0)):
+        genome_setting_error("*genomes_file* contains no genome: " + genomes_file)
+    genomes_table = {str(k): v for k, v in genomes_table.items()}
+    if (genome_id == ""):
+        genome_setting_error("*genome_id* is empty: set it to one of the genomes in " + genomes_file + " (" + ", ".join(genomes_table) + ")")
+    if not (genome_id in genomes_table):
+        genome_setting_error("*genome_id* '" + genome_id + "' is not in " + genomes_file + "\nAvailable genomes: " + ", ".join(genomes_table))
+    genome_entry = genomes_table[genome_id]
+    required_genome_keys = ["fasta_path", "blacklist", "effective_genome_size", "ignore_for_normalization"] + (["dbSNP"] if call_variants else [])
+    if not (isinstance(genome_entry, dict)):
+        genome_setting_error("The genome '" + genome_id + "' in " + genomes_file + " must have the keys: " + ", ".join(required_genome_keys))
+    missing_genome_keys = [k for k in required_genome_keys if not (k in genome_entry)]
+    if (len(missing_genome_keys) > 0):
+        genome_setting_error("The genome '" + genome_id + "' in " + genomes_file + " misses: " + ", ".join(missing_genome_keys))
+    genomes_dir = os.path.dirname(genomes_file)
+    genome_fasta = genome_expand_path(genome_entry["fasta_path"], genomes_dir)
+    blacklist = genome_expand_path(genome_entry["blacklist"], genomes_dir)
+    genomeSize = genome_effective_size(genome_entry["effective_genome_size"], genomes_file + ", genome '" + genome_id + "'")
+    ignore_for_normalization = genome_chromosome_list(genome_entry["ignore_for_normalization"])
+    dbsnp_file = genome_expand_path(genome_entry.get("dbSNP"), genomes_dir)
+else:
+    genome_source = "the 'genomic_annotations' of the config file"
+    genome_fasta = genome_expand_path(genomic_annotations.get("genome_fasta"))
+    blacklist = genome_expand_path(genomic_annotations.get("blacklist"))
+    genomeSize = genome_effective_size(genomic_annotations.get("effective_genomeSize"), "genomic_annotations > effective_genomeSize")
+    ignore_for_normalization = genome_chromosome_list(genomic_annotations.get("ignore_for_normalization"))
+    dbsnp_file = genome_expand_path(config["somatic_variants"].get("dbsnp_file"))
+
+genome_used = genome_id.lower()
+
+# optional deepTools arguments: empty when there is no blacklist / no chromosome to ignore
+blacklist_option = ("--blackListFileName " + blacklist) if (blacklist != "") else ""
+ignore_for_normalization_option = ("--ignoreForNormalization " + ignore_for_normalization) if (ignore_for_normalization != "") else ""
+chromosomes_to_skip_option = ("--chromosomesToSkip " + ignore_for_normalization) if (ignore_for_normalization != "") else ""
 
 
 if ((eval(str(config["bam_features"]["paired_end"])) == True)):
@@ -41,6 +122,30 @@ else:
 home_dir = os.path.join(config["workflow_configuration"]["output_directory"],"")
 shell('mkdir -p {home_dir}')
 workdir: home_dir
+
+
+### Checks of the genome annotations (after 'workdir': relative paths are checked as the rules will read them)
+genome_described = "genome '" + genome_id + "' from " + genome_source
+call_CNV = (eval(str(config["copy_number_variation"]["call_CNV"])) == True)
+correct_GCbias = (eval(str(config["GCbias_correction"]["correct_GCbias"])) == True)
+
+# the FASTA (and its index) is used by the GC-bias correction, the CNV correction and the variant calling
+if (call_variants or call_CNV or correct_GCbias) and not (os.path.isfile(genome_fasta)):
+    genome_setting_error("The genome FASTA does not exist: '" + genome_fasta + "' (" + genome_described + ")")
+if (blacklist != "") and not (os.path.isfile(blacklist)):
+    genome_setting_error("The blacklist does not exist: '" + blacklist + "' (" + genome_described + ")")
+if call_variants:
+    if (dbsnp_file == ""):
+        genome_setting_error("*call_variants* is True but no dbSNP file is given (" + genome_described + ")")
+    elif not (os.path.isfile(dbsnp_file)):
+        genome_setting_error("The dbSNP file does not exist: '" + dbsnp_file + "' (" + genome_described + ")")
+if call_CNV and not (re.sub("_.*$", "", genome_used) in ["hg18", "hg19", "hg38", "mm9", "mm10"]):
+    genome_setting_error("CopywriteR (*call_CNV*) supports only the genomes hg18, hg19, hg38, mm9 and mm10: *genome_id* must be one of them, or start with one of them followed by '_' (e.g. 'hg38_noalt'); found '" + genome_id + "'")
+
+sys.stdout.write("\033[1;36mGenome: " + genome_id + " (from " + genome_source + ")\n\033[0m")
+if (blacklist == ""):
+    sys.stdout.write("\033[1;33mNo blacklist given for the genome '" + genome_id + "': no regions are excluded from the bigWigs, the deepTools QC and the peaks\n\033[0m")
+sys.stdout.flush()
 
 
 ### get the unique samples names and other variables
@@ -623,7 +728,7 @@ rule plotFingerprint:
         sample_config_table = config["workflow_configuration"]["sample_config_table"],
         input_suffix = "_mapq"+str(config["bam_features"]["MAPQ_threshold"])+"_"+DUP+"_sorted.bam",
         read_extension = read_extension,
-        blacklist = blacklist
+        blacklist_option = blacklist_option
     threads:
         max(math.floor(workflow.cores/len(TARGETNAMES)), 1)
     log:
@@ -660,7 +765,7 @@ rule plotFingerprint:
         --samFlagExclude 1024 \
         --outQualityMetrics {output.quality_metrics} \
         --labels ${{LABELS}} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         -p {threads} > {log.out} 2> {log.err}
         """
 
@@ -676,7 +781,7 @@ rule fragmentSizeDistribution:
         fragmentSize_RawFragmentLengths = "05_Quality_controls_and_statistics/fragmentSize_distribution/fragmentSize_distribution_RawFragmentLengths.tab"
     params:
         labels = ' '.join(SAMPLENAMES),
-        blacklist = blacklist
+        blacklist_option = blacklist_option
     threads:
         max((workflow.cores-1), 1)
     log:
@@ -693,7 +798,7 @@ rule fragmentSizeDistribution:
         $CONDA_PREFIX/bin/bamPEFragmentSize \
         --bamfiles {input.all_bams} \
         --binSize 1000000 \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --samplesLabel {params.labels} \
         --histogram {output.fragment_distribution_plot} \
         --table {output.fragmentSize_metrics} \
@@ -711,9 +816,9 @@ rule normalized_bigWig:
         normalized_bigWig = os.path.join("03_bigWig_bamCoverage/RPGC_normalized/", ''.join(["{SAMPLE}_mapq", str(config["bam_features"]["MAPQ_threshold"]), "_", DUP, "_RPGC.normalized_bs", str(config["bigWig_binSize"]), ".bw"])),
     params:
         sample = "{SAMPLE}",
-        blacklist = blacklist,
+        blacklist_option = blacklist_option,
         genomeSize = genomeSize,
-        ignore_for_normalization = ignore_for_normalization,
+        ignore_for_normalization_option = ignore_for_normalization_option,
         read_extension = read_extension,
         bw_binSize = config["bigWig_binSize"]
     threads:
@@ -735,8 +840,8 @@ rule normalized_bigWig:
         --binSize {params.bw_binSize} \
         --normalizeUsing RPGC \
         --effectiveGenomeSize {params.genomeSize} \
-        --ignoreForNormalization {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.ignore_for_normalization_option} \
+        {params.blacklist_option} \
 	    --samFlagExclude 1024 \
         {params.read_extension} \
         -p {threads} > {log.out} 2> {log.err}
@@ -752,9 +857,9 @@ rule raw_bigWig:
         raw_bigWig = os.path.join("03_bigWig_bamCoverage/raw_coverage/", ''.join(["{SAMPLE}_mapq", str(config["bam_features"]["MAPQ_threshold"]), "_", DUP, "_raw.coverage_bs", str(config["bigWig_binSize"]), ".bw"])),
     params:
         sample = "{SAMPLE}",
-        blacklist = blacklist,
+        blacklist_option = blacklist_option,
         genomeSize = genomeSize,
-        ignore_for_normalization = ignore_for_normalization,
+        ignore_for_normalization_option = ignore_for_normalization_option,
         read_extension = read_extension,
         bw_binSize = config["bigWig_binSize"]
     threads:
@@ -776,8 +881,8 @@ rule raw_bigWig:
         --binSize {params.bw_binSize} \
         --normalizeUsing None \
         --effectiveGenomeSize {params.genomeSize} \
-        --ignoreForNormalization {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.ignore_for_normalization_option} \
+        {params.blacklist_option} \
 	    --samFlagExclude 1024 \
         {params.read_extension} \
         -p {threads} > {log.out} 2> {log.err}
@@ -792,8 +897,8 @@ rule multiBigwigSummary_wholeGenome_targets:
         multiBigWig_matrix_wholeGenome = "05_Quality_controls_and_statistics/sample_comparisons_wholeGenome/multiBigWigSummary_matrix_wholeGenome_targets.npz"
     params:
         labels = ' '.join(TARGETNAMES),
-        blacklist = blacklist,
-        ignore_for_normalization = ignore_for_normalization
+        blacklist_option = blacklist_option,
+        chromosomes_to_skip_option = chromosomes_to_skip_option
     threads:
         max((workflow.cores-1), 1)
     log:
@@ -812,8 +917,8 @@ rule multiBigwigSummary_wholeGenome_targets:
         -o {output.multiBigWig_matrix_wholeGenome} \
         --labels {params.labels} \
         --binSize 1000 \
-        --chromosomesToSkip {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.chromosomes_to_skip_option} \
+        {params.blacklist_option} \
         -p {threads} > {log.out} 2> {log.err}
         """
 
@@ -925,8 +1030,8 @@ rule multiBigwigSummary_wholeGenome_inputs:
         multiBigWig_matrix_wholeGenome = "05_Quality_controls_and_statistics/sample_comparisons_wholeGenome/multiBigWigSummary_matrix_wholeGenome_inputs.npz"
     params:
         labels = ' '.join(INPUTNAMES),
-        blacklist = blacklist,
-        ignore_for_normalization = ignore_for_normalization
+        blacklist_option = blacklist_option,
+        chromosomes_to_skip_option = chromosomes_to_skip_option
     threads:
         max((workflow.cores-1), 1)
     log:
@@ -945,8 +1050,8 @@ rule multiBigwigSummary_wholeGenome_inputs:
         -o {output.multiBigWig_matrix_wholeGenome} \
         --labels {params.labels} \
         --binSize 1000 \
-        --chromosomesToSkip {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.chromosomes_to_skip_option} \
+        {params.blacklist_option} \
         -p {threads} > {log.out} 2> {log.err}
         """
 
@@ -1384,8 +1489,8 @@ rule multiBigwigSummary_atPeaks:
         multiBigWig_matrix_atPeaks = "05_Quality_controls_and_statistics/sample_comparisons_atPeaks/multiBigWigSummary_matrix_atPeaks.npz"
     params:
         labels = ' '.join(TARGETNAMES),
-        blacklist = blacklist,
-        ignore_for_normalization = ignore_for_normalization
+        blacklist_option = blacklist_option,
+        chromosomes_to_skip_option = chromosomes_to_skip_option
     threads:
         max((workflow.cores-1), 1)
     log:
@@ -1405,8 +1510,8 @@ rule multiBigwigSummary_atPeaks:
         -o {output.multiBigWig_matrix_atPeaks} \
         --labels {params.labels} \
         --binSize 1000 \
-        --chromosomesToSkip {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.chromosomes_to_skip_option} \
+        {params.blacklist_option} \
         -p {threads} > {log.out} 2> {log.err}
         """
 
@@ -1573,7 +1678,11 @@ if ((eval(str(config["bam_features"]["paired_end"])) == True)):
             printf '{params.target}\\t'$CALLING_MODE'\\t'$peak_count'\\t'$frip_round'\\t'$genomecov_round'\\n' > {output.qc}
 
 	        # add chr to peak files
-            $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a $PEAK -b {params.blacklist} | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > $PEAK_CHR
+            if [ -n "{params.blacklist}" ]; then
+                $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a $PEAK -b {params.blacklist}
+            else
+                cat $PEAK
+            fi | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > $PEAK_CHR
 	        """
 
     rule aggregate_FRiP_PE:
@@ -1657,7 +1766,11 @@ else:
             printf '{params.target}\\t'$CALLING_MODE'\\t'$peak_count'\\t'$frip_round'\\t'$genomecov_round'\\n' > {output.qc}
 
 	        # add chr to peak files
-            $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a $PEAK -b {params.blacklist} | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > $PEAK_CHR
+            if [ -n "{params.blacklist}" ]; then
+                $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a $PEAK -b {params.blacklist}
+            else
+                cat $PEAK
+            fi | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > $PEAK_CHR
 	        """
 
     rule aggregate_FRiP_SE:
@@ -1710,7 +1823,7 @@ rule compute_GC_bias:
         sample = "{SAMPLE}",
         genome = genome_fasta,
         genomeSize = genomeSize,
-        blacklist = blacklist,
+        blacklist_option = blacklist_option,
         fragmentLength = str(config["GCbias_correction"]["GCbias_fragment_length"])
     log:
         out = "01_BAM_filtered/GCbias_corrected_files/GCbias_frequencies_files/logs/{SAMPLE}_GCbiasFrequencies.out",
@@ -1728,7 +1841,7 @@ rule compute_GC_bias:
         --effectiveGenomeSize {params.genomeSize} \
         --genome {input.genome_2bit} \
         --fragmentLength {params.fragmentLength} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --numberOfProcessors {threads} \
         --biasPlot {output.biasPlot} \
         --GCbiasFrequenciesFile {output.GCbiasFrequenciesFile} > {log.out} 2> {log.err}
@@ -1781,9 +1894,9 @@ rule GCcorrected_normalized_bigWig:
         normalized_bigWig = os.path.join("03_bigWig_bamCoverage/RPGC_normalized_GC.corrected/", ''.join(["{SAMPLE}_mapq", str(config["bam_features"]["MAPQ_threshold"]), "_", DUP, "_RPGC.normalized_bs", str(config["bigWig_binSize"]), "_GC.corrected.bw"])),
     params:
         sample = "{SAMPLE}",
-        blacklist = blacklist,
+        blacklist_option = blacklist_option,
         genomeSize = genomeSize,
-        ignore_for_normalization = ignore_for_normalization,
+        ignore_for_normalization_option = ignore_for_normalization_option,
         read_extension = read_extension,
         bw_binSize = config["bigWig_binSize"]
     threads:
@@ -1805,8 +1918,8 @@ rule GCcorrected_normalized_bigWig:
         --binSize {params.bw_binSize} \
         --normalizeUsing RPGC \
         --effectiveGenomeSize {params.genomeSize} \
-        --ignoreForNormalization {params.ignore_for_normalization} \
-        --blackListFileName {params.blacklist} \
+        {params.ignore_for_normalization_option} \
+        {params.blacklist_option} \
 	    --samFlagExclude 1024 \
         {params.read_extension} \
         -p {threads} > {log.out} 2> {log.err}
@@ -1849,7 +1962,7 @@ rule GATK_bam_base_quality_score_recalibration:
         sample = "{TARGET}",
         gatk_directory = GATKDIR,
         genome = genome_fasta,
-        dbsnp = config["somatic_variants"]["dbsnp_file"]
+        dbsnp = dbsnp_file
     log:
         readGroup_log = os.path.join(GATKDIR, "recalibrated_bams/logs/{TARGET}_addReadGroup.log"),
         BaseRecalibrator_log = os.path.join(GATKDIR, "recalibrated_bams/logs/{TARGET}_BaseRecalibrator.log"),
@@ -1902,7 +2015,7 @@ rule plotCoverage_merged_peaks:
         coverage_plot = os.path.join(GATKDIR, "coverage_plots/{TARGET}_plotCoverage.pdf")
     params:
         label = "{TARGET}",
-        blacklist = blacklist
+        blacklist_option = blacklist_option
     threads:
         max(math.floor(workflow.cores/len(TARGETNAMES)), 1)
     log:
@@ -1917,7 +2030,7 @@ rule plotCoverage_merged_peaks:
         --bamfiles {input.target_bam_bsqr} \
         --labels {params.label} \
         --BED {input.concatenation_bed_collapsed_sorted} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --plotFile {output.coverage_plot} \
         --plotTitle {params.label} \
         --numberOfProcessors {threads} &> {log.out}
@@ -2060,7 +2173,7 @@ rule SnpSift_annotate_SNPs:
         filtered_snp_vcf_gz_annotated_idx = os.path.join(GATKDIR, ''.join(["VCF/SNP/{TARGET}_", DUP, "_gatk-snp_filtered.DP", str(config["somatic_variants"]["DP_snp_threshold"]), ".QUAL", str(config["somatic_variants"]["QUAL_snp_threshold"]), "_annotated.vcf.gz.tbi"]))
     params:
         sample = "{TARGET}",
-        dbsnp = config["somatic_variants"]["dbsnp_file"]
+        dbsnp = dbsnp_file
     threads:
         max(math.floor(workflow.cores/len(TARGETNAMES)), 1)
     log:
@@ -2241,7 +2354,7 @@ rule SnpSift_annotate_InDels:
         filtered_indel_vcf_gz_annotated_idx = os.path.join(GATKDIR, ''.join(["VCF/InDel/{TARGET}_", DUP, "_gatk-indel_filtered.DP", str(config["somatic_variants"]["DP_indel_threshold"]), ".QUAL", str(config["somatic_variants"]["QUAL_indel_threshold"]), "_annotated.vcf.gz.tbi"]))
     params:
         sample = "{TARGET}",
-        dbsnp = config["somatic_variants"]["dbsnp_file"]
+        dbsnp = dbsnp_file
     threads:
         max(math.floor(workflow.cores/len(TARGETNAMES)), 1)
     log:
@@ -2598,7 +2711,7 @@ rule convert_CNA_to_bedGraph:
 
 
 # Create reference genome index if not present
-if not any([os.path.exists(''.join([re.sub(".gz", "", config["genomic_annotations"]["genome_fasta"], count=0, flags=0),".fai"]))]):
+if not any([os.path.exists(''.join([re.sub(".gz", "", genome_fasta, count=0, flags=0),".fai"]))]):
     rule make_reference_genome_index:
         input:
             genome = ancient(genome_fasta)
@@ -2739,7 +2852,7 @@ rule bigwigAverage_replicate_groups:
         group = "{GROUP}",
         bw_set = "{BWSET}",
         outdir = os.path.join("03_bigWig_bamCoverage", "{BWSET}_merged"),
-        blacklist = blacklist,
+        blacklist_option = blacklist_option,
         bw_binSize = config["bigWig_binSize"]
     threads:
         max(math.floor(workflow.cores/max(len(GROUPNAMES), 1)), 1)
@@ -2758,7 +2871,7 @@ rule bigwigAverage_replicate_groups:
         -b {input.bigWigs} \
         -o {output.group_average} \
         --binSize {params.bw_binSize} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         -p {threads} > {log.out} 2> {log.err}
         """
 
